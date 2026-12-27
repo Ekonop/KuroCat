@@ -43,6 +43,8 @@
 
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <cstdlib>
 #include <cstring>
@@ -1031,39 +1033,123 @@ static std::string extractVersionFromHtml(const std::string& html) {
 static constexpr size_t UPDATE_MAX_SHA256SUMS_BYTES = 64u * 1024u;
 static constexpr size_t UPDATE_MAX_METADATA_BYTES = 2u * 1024u * 1024u;
 
-static std::string shQuote(const std::string& s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
+static std::atomic<bool> g_appShuttingDown{false};
+
+static bool hasProgramInPath(const char* name) {
+    gchar* found = g_find_program_in_path(name);
+    if (!found) return false;
+    g_free(found);
+    return true;
+}
+
+static int runArgvStatus(const std::vector<std::string>& args) {
+    if (args.empty()) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
     }
-    return out + "'";
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int runArgvCapture(const std::vector<std::string>& args, std::string& out,
+                          size_t maxBytes, bool mergeStderr = false) {
+    out.clear();
+    if (args.empty()) return -1;
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (!mergeStderr) dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        if (mergeStderr) dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(pfd[1]);
+    char buf[1024];
+    bool overflow = false;
+    while (true) {
+        ssize_t n = read(pfd[0], buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (out.size() + (size_t)n > maxBytes) {
+            overflow = true;
+            out.clear();
+            break;
+        }
+        out.append(buf, (size_t)n);
+    }
+    close(pfd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (overflow) return -2;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static bool copyFileBinary(const std::string& src, const std::string& dst) {
+    std::ifstream in(src, std::ios::binary);
+    if (!in.is_open()) return false;
+    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << in.rdbuf();
+    return in.good() || in.eof() ? out.good() : false;
 }
 
 static std::string fetchUrlBody(const std::string& url, bool acceptGitHubJson = false,
                                 size_t maxBytes = UPDATE_MAX_METADATA_BYTES) {
-    std::string qUrl = shQuote(url);
-    std::string curlAccept = acceptGitHubJson ? " -H 'Accept: application/vnd.github+json'" : "";
-    std::string wgetAccept = acceptGitHubJson ? " --header='Accept: application/vnd.github+json'" : "";
-    std::string cmd = std::string("if command -v curl >/dev/null 2>&1; then ") +
-        "curl -fsSL --proto '=https' --max-time 8 -A KuroCat/" + APP_VERSION + curlAccept + " " + qUrl + " 2>/dev/null; " +
-        "elif command -v wget >/dev/null 2>&1; then " +
-        "wget -qO- --https-only --timeout=8 -U KuroCat/" + APP_VERSION + wgetAccept + " " + qUrl + " 2>/dev/null; fi";
-    std::string body;
-    bool overflow = false;
-    if (FILE* fp = popen(cmd.c_str(), "r")) {
-        char buf[1024];
-        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
-            if (body.size() + n > maxBytes) {
-                overflow = true;
-                body.clear();
-                break;
-            }
-            body.append(buf, n);
-        }
-        int rc = pclose(fp);
-        if (overflow || rc != 0) body.clear();
+    std::vector<std::string> args;
+    const std::string ua = std::string("KuroCat/") + APP_VERSION;
+    if (hasProgramInPath("curl")) {
+        args = { "curl", "-fsSL", "--proto", "=https", "--max-time", "8", "-A", ua };
+        if (acceptGitHubJson) { args.push_back("-H"); args.push_back("Accept: application/vnd.github+json"); }
+        args.push_back(url);
+    } else if (hasProgramInPath("wget")) {
+        args = { "wget", "-qO-", "--https-only", "--timeout=8", "-U", ua };
+        if (acceptGitHubJson) args.push_back("--header=Accept: application/vnd.github+json");
+        args.push_back(url);
+    } else {
+        return {};
     }
+    std::string body;
+    if (runArgvCapture(args, body, maxBytes, false) != 0) body.clear();
     return body;
 }
 
@@ -1123,23 +1209,20 @@ static std::string extractRedirectLocationFromHeaders(const std::string& headers
 
 /// Fetches the HTTP 301/302 Location header without following redirects (avoids downloading HTML).
 static std::string fetchRedirectLocation(const std::string& url) {
-    std::string qUrl = shQuote(url);
-    std::string cmd = std::string("if command -v curl >/dev/null 2>&1; then ") +
-        "curl -sS --proto '=https' --max-time 5 -A KuroCat/" + APP_VERSION + " -D - -o /dev/null " + qUrl + " 2>/dev/null; " +
-        "elif command -v wget >/dev/null 2>&1; then " +
-        "wget --https-only --max-redirect=0 --timeout=5 -U KuroCat/" + APP_VERSION + " -S --spider " + qUrl + " 2>&1; fi";
+    std::vector<std::string> args;
+    bool mergeStderr = false;
+    const std::string ua = std::string("KuroCat/") + APP_VERSION;
+    if (hasProgramInPath("curl")) {
+        args = { "curl", "-sS", "--proto", "=https", "--max-time", "5", "-A", ua, "-D", "-", "-o", "/dev/null", url };
+    } else if (hasProgramInPath("wget")) {
+        args = { "wget", "--https-only", "--max-redirect=0", "--timeout=5", "-U", ua, "-S", "--spider", url };
+        mergeStderr = true;
+    } else {
+        return {};
+    }
     std::string headers;
     constexpr size_t MAX_HEADER_BYTES = 32u * 1024u;
-    if (FILE* fp = popen(cmd.c_str(), "r")) {
-        char buf[1024];
-        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
-            if (headers.size() < MAX_HEADER_BYTES) {
-                size_t take = std::min(n, MAX_HEADER_BYTES - headers.size());
-                headers.append(buf, take);
-            }
-        }
-        pclose(fp);
-    }
+    runArgvCapture(args, headers, MAX_HEADER_BYTES, mergeStderr);
     return extractRedirectLocationFromHeaders(headers);
 }
 
@@ -1230,22 +1313,21 @@ static void startAsyncUpdateCheck(bool manual, int delayMs = 0) {
             }
         }
 
+        if (g_appShuttingDown.load()) { delete res; return; }
         g_idle_add(+[](gpointer data) -> gboolean {
-            auto* r = static_cast<LinuxUpdateResult*>(data);
+            std::unique_ptr<LinuxUpdateResult> r(static_cast<LinuxUpdateResult*>(data));
+            if (g_appShuttingDown.load() || !g_app) return G_SOURCE_REMOVE;
             bool isManual = r->manual;
-            if (g_app) {
-                isManual = isManual || g_app->pendingManualUpdateCheck;
-                g_app->isCheckingUpdates = false;
-                g_app->pendingManualUpdateCheck = false;
-            }
-            if (g_app && r->ok && r->hasUpdate) {
+            isManual = isManual || g_app->pendingManualUpdateCheck;
+            g_app->isCheckingUpdates = false;
+            g_app->pendingManualUpdateCheck = false;
+            if (r->ok && r->hasUpdate) {
                 g_app->availableUpdateVersion = r->latestTag;
                 g_app->availableUpdateUrl = r->releaseUrl;
                 g_app->availableUpdateSha256 = r->sha256;
                 g_app->availableUpdateGithubPath = r->githubPath;
                 g_app->availableUpdateMirrorPath = r->mirrorPath;
                 if (!isManual && g_app->settings.suppressAutoUpdatePrompt) {
-                    delete r;
                     return G_SOURCE_REMOVE;
                 }
                 // No Russian notes are published; Russian falls back to the English notes.
@@ -1304,7 +1386,6 @@ static void startAsyncUpdateCheck(bool manual, int delayMs = 0) {
                 gtk_dialog_run(GTK_DIALOG(dlg));
                 gtk_widget_destroy(dlg);
             }
-            delete r;
             return G_SOURCE_REMOVE;
         }, res);
     }).detach();
@@ -1362,16 +1443,24 @@ static void startInAppUpdate() {
         std::string tarPath = workDir + "/update.tar.gz";
         std::string newBin = workDir + "/kurocat";
 
-        if (!exePath.empty()) {
+        if (!exePath.empty() && !g_appShuttingDown.load()) {
             // Try the kurocat.cc mirror first, then fall back to GitHub; accept whichever download matches GitHub's SHA-256.
             bool verified = false;
-            std::string mk = "rm -rf " + shQuote(workDir) + " && mkdir -p " + shQuote(workDir);
-            if (std::system(mk.c_str()) == 0) {
+            runArgvStatus({ "rm", "-rf", workDir });
+            if (g_mkdir_with_parents(workDir.c_str(), 0700) == 0) {
+                const bool hasCurl = hasProgramInPath("curl");
+                const bool hasWget = hasProgramInPath("wget");
                 for (const std::string& src : { mirrorUrl, githubUrl }) {
-                    if (src.empty()) continue;
-                    std::string dl = "rm -f " + shQuote(tarPath) + " && (curl -fsSL --proto '=https' --max-time 120 -o " + shQuote(tarPath) +
-                        " " + shQuote(src) + " 2>/dev/null || wget -qO " + shQuote(tarPath) + " --https-only --timeout=120 " + shQuote(src) + " 2>/dev/null)";
-                    if (std::system(dl.c_str()) != 0) continue;
+                    if (src.empty() || g_appShuttingDown.load()) continue;
+                    unlink(tarPath.c_str());
+                    int dlRc = -1;
+                    if (hasCurl) {
+                        dlRc = runArgvStatus({ "curl", "-fsSL", "--proto", "=https", "--max-time", "120", "-o", tarPath, src });
+                    }
+                    if (dlRc != 0 && hasWget) {
+                        dlRc = runArgvStatus({ "wget", "-qO", tarPath, "--https-only", "--timeout=120", src });
+                    }
+                    if (dlRc != 0) continue;
                     if (kuro_update::digestsMatch(kuro_update::sha256FileHex(tarPath.c_str()), expectedSha)) {
                         verified = true;
                         break;
@@ -1379,8 +1468,8 @@ static void startInAppUpdate() {
                     std::fprintf(stderr, "[KuroCat] Update from %s rejected: SHA-256 mismatch\n", src.c_str());
                 }
             }
-            std::string untar = "tar -xzf " + shQuote(tarPath) + " -C " + shQuote(workDir) + " --no-same-owner";
-            if (verified && std::system(untar.c_str()) == 0) {
+            if (verified && !g_appShuttingDown.load() &&
+                runArgvStatus({ "tar", "-xzf", tarPath, "-C", workDir, "--no-same-owner" }) == 0) {
                 struct stat st{};
                 if (stat(newBin.c_str(), &st) == 0 && st.st_size > 10000) {
                     size_t slash = exePath.rfind('/');
@@ -1394,30 +1483,33 @@ static void startInAppUpdate() {
                     }
                     std::string targetDir = targetPath.substr(0, targetPath.rfind('/'));
                     std::string tmpTarget = targetPath + ".new";
-                    std::string installCmd = "mkdir -p " + shQuote(targetDir) +
-                        " && cp -f " + shQuote(newBin) + " " + shQuote(tmpTarget) +
-                        " && chmod 755 " + shQuote(tmpTarget) +
-                        " && mv -f " + shQuote(tmpTarget) + " " + shQuote(targetPath);
-                    if (std::system(installCmd.c_str()) == 0) {
+                    if (g_mkdir_with_parents(targetDir.c_str(), 0755) == 0 &&
+                        copyFileBinary(newBin, tmpTarget) &&
+                        chmod(tmpTarget.c_str(), 0755) == 0 &&
+                        rename(tmpTarget.c_str(), targetPath.c_str()) == 0) {
                         ok = true;
                         if (perUser) {
                             writeUserDesktopEntry(targetPath);
-                            std::string iconDir = homeDir() + "/.local/share/icons/hicolor/scalable/apps";
-                            std::string iconCmd = "[ -f " + shQuote(workDir + "/kurocat.svg") + " ] && mkdir -p " + shQuote(iconDir) +
-                                " && cp -f " + shQuote(workDir + "/kurocat.svg") + " " + shQuote(iconDir + "/kurocat.svg");
-                            (void)std::system(iconCmd.c_str());
+                            std::string iconSrc = workDir + "/kurocat.svg";
+                            if (access(iconSrc.c_str(), R_OK) == 0) {
+                                std::string iconDir = homeDir() + "/.local/share/icons/hicolor/scalable/apps";
+                                if (g_mkdir_with_parents(iconDir.c_str(), 0755) == 0) {
+                                    (void)copyFileBinary(iconSrc, iconDir + "/kurocat.svg");
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        std::string cleanupCmd = "rm -rf " + shQuote(workDir);
-        (void)std::system(cleanupCmd.c_str());
+        runArgvStatus({ "rm", "-rf", workDir });
+        if (g_appShuttingDown.load()) return;
 
         auto* res = new std::pair<bool, std::string>(ok, targetPath);
         g_idle_add(+[](gpointer data) -> gboolean {
-            auto* p = static_cast<std::pair<bool, std::string>*>(data);
-            if (g_app) g_app->isUpdating = false;
+            std::unique_ptr<std::pair<bool, std::string>> p(static_cast<std::pair<bool, std::string>*>(data));
+            if (g_appShuttingDown.load() || !g_app) return G_SOURCE_REMOVE;
+            g_app->isUpdating = false;
             if (p->first && !p->second.empty()) {
                 // Hand the single-instance lock to the new binary before it starts.
                 releaseSingleInstance();
@@ -1456,7 +1548,6 @@ static void startInAppUpdate() {
                     openUrlInBrowser(url);
                 }
             }
-            delete p;
             return G_SOURCE_REMOVE;
         }, res);
     }).detach();
@@ -5675,6 +5766,7 @@ int main(int argc, char** argv) {
     startAsyncUpdateCheck(false, 2500);
 
     gtk_main();
+    g_appShuttingDown.store(true);
     if (app.x11AppFocusFilterInstalled) {
         if (GdkDisplay* gdpy = gdk_display_get_default()) {
             if (GdkScreen* scr = gdk_display_get_default_screen(gdpy)) {
