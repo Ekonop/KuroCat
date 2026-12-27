@@ -4750,6 +4750,7 @@ static void refreshWindowGeometry(LinuxApp& app) {
 /// 10fps when the cat is asleep, 4fps when hidden. "高帧率 60fps" in the menu restores 60fps.
 static guint desiredFrameIntervalMs(const LinuxApp& app) {
     if (!app.isVisible || app.hiddenByFullscreen) return 250;
+    if (app.settings.highFrameRate) return 16;
     double now = nowSeconds();
     bool busy = app.isDragging || !app.input.activeKeys.empty()
         || app.input.leftMouseDown || app.input.rightMouseDown || app.input.otherMouseDown
@@ -4773,7 +4774,7 @@ static guint desiredFrameIntervalMs(const LinuxApp& app) {
         || app.physics.isSkinSwapping()
         || app.pluginRuntime.hasActiveAnimation()
         || app.dropHoverState.active;
-    if (busy) return app.settings.highFrameRate ? 16 : 33;
+    if (busy) return 33;
     // Headphone nod/sway is continuous motion: keep it at 30fps instead of the 20fps idle rate (#52).
     if (app.physics.musicIntensity > 0.01f || app.physics.isMusicPlaying) return 33;
     if (app.physics.sleepiness > 0.6f) return 100;
