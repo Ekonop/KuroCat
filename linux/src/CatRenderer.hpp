@@ -410,7 +410,7 @@ public:
             cairo_translate(cr, CatPhysics::CanvasWidth, 0.0);
             cairo_scale(cr, -1.0, 1.0);
         }
-        cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
+        cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
 
         float scruff = std::clamp(physics.scruffDrag.value, 0.0f, 1.0f);
         float lie = std::clamp(physics.lieIntensity.value, 0.0f, 1.0f);
@@ -1870,16 +1870,202 @@ private:
         Pt br = KeyboardLayout::screenQuadPoint(1.016f, 1.04f);
         constexpr float depth = 6.0f;  // deeper case reads as a chunky mechanical board
 
-        drawRoundedQuadPath(cr, {tl.x, tl.y + depth + 2}, {tr.x, tr.y + depth + 2},
-                                {br.x, br.y + depth + 3}, {bl.x, bl.y + depth + 3}, 6.0);
-        cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
-        cairo_fill(cr);
-
         RGBA baseCol   = { kbSkin.base.r, kbSkin.base.g, kbSkin.base.b, kbSkin.base.a };
         RGBA deckCol   = { kbSkin.deck.r, kbSkin.deck.g, kbSkin.deck.b, kbSkin.deck.a };
         RGBA keyCol    = { kbSkin.key.r, kbSkin.key.g, kbSkin.key.b, kbSkin.key.a };
         RGBA borderCol = { kbSkin.keyBorder.r, kbSkin.keyBorder.g, kbSkin.keyBorder.b, kbSkin.keyBorder.a };
         RGBA accentCol = { kbSkin.accent.r, kbSkin.accent.g, kbSkin.accent.b, kbSkin.accent.a };
+        constexpr float padU = 0.0028f;
+        constexpr float padV = 0.014f;
+        RGBA glowCol = eyePrimary(eyeTheme);
+
+        // Cache keyboard layers at 2x oversampling so idle frames avoid re-rasterizing 80+ keycaps
+        // and Pango/Cairo legends every tick.
+        struct KbLayerCache {
+            cairo_surface_t* staticSurf = nullptr;
+            cairo_surface_t* legendSurf = nullptr;
+            std::string staticKey;
+            std::string legendKey;
+            double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+            ~KbLayerCache() {
+                if (staticSurf) cairo_surface_destroy(staticSurf);
+                if (legendSurf) cairo_surface_destroy(legendSurf);
+            }
+        };
+        static KbLayerCache s_kbCache;
+        const bool kbLevel = KeyboardLayout::levelKeyboard();
+        const double kbMinX = std::floor(std::min({tl.x, tr.x, bl.x, br.x}) - 10.0);
+        const double kbMaxX = std::ceil(std::max({tl.x, tr.x, bl.x, br.x}) + 10.0);
+        const double kbMinY = std::floor(std::min({tl.y, tr.y, bl.y, br.y}) - 10.0);
+        const double kbMaxY = std::ceil(std::max({tl.y, tr.y, bl.y, br.y}) + depth + 12.0);
+        const double kbW = std::max(1.0, kbMaxX - kbMinX);
+        const double kbH = std::max(1.0, kbMaxY - kbMinY);
+        constexpr double kbScale = 2.0;
+        const int surfW = (int)std::ceil(kbW * kbScale);
+        const int surfH = (int)std::ceil(kbH * kbScale);
+
+        auto renderLegendsTo = [&](cairo_t* targetCr) {
+            cairo_select_font_face(targetCr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+            for (const auto& cap : KeyboardLayout::keycaps()) {
+                bool isSpace = (cap.key == PhysicalKey::Space);
+                std::string legend = isSpace ? std::string("space") : keycapLegend(cap.key);
+                if (legend.empty()) continue;
+                float su0 = (1.0f - (cap.xUnits + cap.widthUnits)) + padU;
+                float su1 = (1.0f - cap.xUnits) - padU;
+                float sv0 = (1.0f - (cap.row + 1) / 5.0f) + padV;
+                float sv1 = (1.0f - cap.row / 5.0f) - padV;
+                const KeycapInset ki = keycapInset(0.0f);
+                const float tv0 = sv0 + ki.top, tv1 = sv1 - ki.bottom;
+                Pt kTL = KeyboardLayout::screenQuadPoint(su0 + ki.side, tv0);
+                Pt kTR = KeyboardLayout::screenQuadPoint(su1 - ki.side, tv0);
+                Pt kBR = KeyboardLayout::screenQuadPoint(su1 - ki.side, tv1);
+                Pt kBL = KeyboardLayout::screenQuadPoint(su0 + ki.side, tv1);
+                double cx = (kTL.x + kTR.x + kBR.x + kBL.x) * 0.25;
+                double cy = (kTL.y + kTR.y + kBR.y + kBL.y) * 0.25;
+                if (isSpace) {
+                    Pt sp = KeyboardLayout::screenQuadPoint(su0 + (su1 - su0) * 0.82f, (tv0 + tv1) * 0.5f);
+                    cx = sp.x;
+                    cy = sp.y;
+                }
+                if (cap.isAmberAccent) {
+                    if (kbSkin.accent.luminance() >= 0.45) cairo_set_source_rgba(targetCr, 0.14, 0.14, 0.16, 0.82);
+                    else cairo_set_source_rgba(targetCr, 0.96, 0.96, 0.98, 0.90);
+                } else if (kbSkin.darkText) {
+                    cairo_set_source_rgba(targetCr, 0.14, 0.14, 0.16, 0.78);
+                } else {
+                    cairo_set_source_rgba(targetCr, 0.88, 0.90, 0.92, 0.82);
+                }
+                const double legendSize = g_utf8_strlen(legend.c_str(), -1) <= 1 ? 5.2 : 3.8;
+                cairo_set_font_size(targetCr, legendSize);
+                cairo_text_extents_t ext;
+                cairo_text_extents(targetCr, legend.c_str(), &ext);
+                cairo_save(targetCr);
+                cairo_translate(targetCr, cx, cy);
+                cairo_rotate(targetCr, kbLevel ? 3.14159265358979 : (3.14159265358979 + 0.052));
+                if (flipped) cairo_scale(targetCr, -1.0, 1.0);
+                if (cap.key == PhysicalKey::Enter) {
+                    cairo_set_line_width(targetCr, 1.05);
+                    cairo_set_line_cap(targetCr, CAIRO_LINE_CAP_ROUND);
+                    cairo_set_line_join(targetCr, CAIRO_LINE_JOIN_ROUND);
+                    cairo_move_to(targetCr, 3.2, -2.0);
+                    cairo_line_to(targetCr, 3.2, 1.2);
+                    cairo_line_to(targetCr, -3.0, 1.2);
+                    cairo_stroke(targetCr);
+                    cairo_move_to(targetCr, -1.1, -0.5);
+                    cairo_line_to(targetCr, -3.2, 1.2);
+                    cairo_line_to(targetCr, -1.1, 2.9);
+                    cairo_stroke(targetCr);
+                } else if (g_str_is_ascii(legend.c_str())) {
+                    cairo_move_to(targetCr, -(ext.width * 0.5 + ext.x_bearing), -(ext.height * 0.5 + ext.y_bearing));
+                    cairo_show_text(targetCr, legend.c_str());
+                } else {
+                    drawCenteredLabel(targetCr, legend, legendSize);
+                }
+                cairo_restore(targetCr);
+            }
+        };
+
+        const std::string kbColorSig = kbSkin.id + (showLegends ? "|L" : "|N") + (flipped ? "|F" : "|U") + (kbLevel ? "|V" : "|T")
+            + "|" + std::to_string((int)std::lround(kbSkin.base.r * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.base.g * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.base.b * 255))
+            + "|" + std::to_string((int)std::lround(kbSkin.deck.r * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.deck.g * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.deck.b * 255))
+            + "|" + std::to_string((int)std::lround(kbSkin.key.r * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.key.g * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.key.b * 255))
+            + "|" + std::to_string((int)std::lround(kbSkin.accent.r * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.accent.g * 255))
+            + "," + std::to_string((int)std::lround(kbSkin.accent.b * 255))
+            + (kbSkin.darkText ? "|D" : "|W")
+            + "|" + std::to_string(surfW) + "x" + std::to_string(surfH);
+
+        if (!marquee && physics.keyGlow.empty() && surfW > 0 && surfH > 0) {
+            if (!s_kbCache.staticSurf || s_kbCache.staticKey != kbColorSig) {
+                if (s_kbCache.staticSurf) cairo_surface_destroy(s_kbCache.staticSurf);
+                s_kbCache.staticSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, surfW, surfH);
+                s_kbCache.staticKey = kbColorSig;
+                s_kbCache.x = kbMinX; s_kbCache.y = kbMinY; s_kbCache.w = kbW; s_kbCache.h = kbH;
+                cairo_t* kc = cairo_create(s_kbCache.staticSurf);
+                cairo_set_antialias(kc, CAIRO_ANTIALIAS_DEFAULT);
+                cairo_scale(kc, kbScale, kbScale);
+                cairo_translate(kc, -kbMinX, -kbMinY);
+                drawRoundedQuadPath(kc, {tl.x, tl.y + depth + 2}, {tr.x, tr.y + depth + 2},
+                                        {br.x, br.y + depth + 3}, {bl.x, bl.y + depth + 3}, 6.0);
+                cairo_set_source_rgba(kc, 0, 0, 0, 0.22);
+                cairo_fill(kc);
+                cairo_set_line_join(kc, CAIRO_LINE_JOIN_ROUND);
+                drawRoundedQuadPath(kc, {tl.x, tl.y + depth}, {tr.x, tr.y + depth},
+                                        {br.x, br.y + depth}, {bl.x, bl.y + depth}, 5.5);
+                setCol(kc, baseCol);
+                cairo_fill(kc);
+                drawRoundedQuadPath(kc, tl, tr, br, bl, 5.0);
+                setCol(kc, deckCol);
+                cairo_fill(kc);
+                for (const auto& cap : KeyboardLayout::keycaps()) {
+                    float su0 = (1.0f - (cap.xUnits + cap.widthUnits)) + padU;
+                    float su1 = (1.0f - cap.xUnits) - padU;
+                    float sv0 = (1.0f - (cap.row + 1) / 5.0f) + padV;
+                    float sv1 = (1.0f - cap.row / 5.0f) - padV;
+                    const KeycapInset ki = keycapInset(0.0f);
+                    Pt fTL = KeyboardLayout::screenQuadPoint(su0, sv0);
+                    Pt fTR = KeyboardLayout::screenQuadPoint(su1, sv0);
+                    Pt fBR = KeyboardLayout::screenQuadPoint(su1, sv1);
+                    Pt fBL = KeyboardLayout::screenQuadPoint(su0, sv1);
+                    const float tv0 = sv0 + ki.top, tv1 = sv1 - ki.bottom;
+                    Pt kTL = KeyboardLayout::screenQuadPoint(su0 + ki.side, tv0);
+                    Pt kTR = KeyboardLayout::screenQuadPoint(su1 - ki.side, tv0);
+                    Pt kBR = KeyboardLayout::screenQuadPoint(su1 - ki.side, tv1);
+                    Pt kBL = KeyboardLayout::screenQuadPoint(su0 + ki.side, tv1);
+                    RGBA fill = cap.isAmberAccent ? accentCol : keyCol;
+                    const KeycapShades shades = keycapShades(fill);
+                    drawRoundedQuadPath(kc, fTL, fTR, fBR, fBL, 1.6);
+                    setCol(kc, shades.skirt);
+                    cairo_fill_preserve(kc);
+                    setCol(kc, borderCol);
+                    cairo_set_line_width(kc, 0.65);
+                    cairo_stroke(kc);
+                    drawRoundedQuadPath(kc, kTL, kTR, kBR, kBL, 1.2);
+                    setCol(kc, shades.top);
+                    cairo_fill(kc);
+                    cairo_move_to(kc, kTL.x + 0.4, kTL.y + 0.35);
+                    cairo_line_to(kc, kTR.x - 0.4, kTR.y + 0.35);
+                    cairo_set_source_rgba(kc, 1.0, 1.0, 1.0, shades.highlight);
+                    cairo_set_line_width(kc, 0.55);
+                    cairo_stroke(kc);
+                }
+                if (showLegends) renderLegendsTo(kc);
+                cairo_destroy(kc);
+            }
+            cairo_save(cr);
+            cairo_translate(cr, s_kbCache.x, s_kbCache.y);
+            cairo_scale(cr, 1.0 / kbScale, 1.0 / kbScale);
+            cairo_set_source_surface(cr, s_kbCache.staticSurf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+            cairo_paint(cr);
+            cairo_restore(cr);
+            return;
+        }
+
+        const bool useCachedLegends = showLegends && physics.keyGlow.empty() && surfW > 0 && surfH > 0;
+        if (useCachedLegends && (!s_kbCache.legendSurf || s_kbCache.legendKey != kbColorSig)) {
+            if (s_kbCache.legendSurf) cairo_surface_destroy(s_kbCache.legendSurf);
+            s_kbCache.legendSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, surfW, surfH);
+            s_kbCache.legendKey = kbColorSig;
+            s_kbCache.x = kbMinX; s_kbCache.y = kbMinY; s_kbCache.w = kbW; s_kbCache.h = kbH;
+            cairo_t* lc = cairo_create(s_kbCache.legendSurf);
+            cairo_set_antialias(lc, CAIRO_ANTIALIAS_DEFAULT);
+            cairo_scale(lc, kbScale, kbScale);
+            cairo_translate(lc, -kbMinX, -kbMinY);
+            renderLegendsTo(lc);
+            cairo_destroy(lc);
+        }
+
+        drawRoundedQuadPath(cr, {tl.x, tl.y + depth + 2}, {tr.x, tr.y + depth + 2},
+                                {br.x, br.y + depth + 3}, {bl.x, bl.y + depth + 3}, 6.0);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+        cairo_fill(cr);
 
         cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
         drawRoundedQuadPath(cr, {tl.x, tl.y + depth}, {tr.x, tr.y + depth},
@@ -1890,10 +2076,6 @@ private:
         drawRoundedQuadPath(cr, tl, tr, br, bl, 5.0);
         setCol(cr, deckCol);
         cairo_fill(cr);
-
-        constexpr float padU = 0.0028f;
-        constexpr float padV = 0.014f;
-        RGBA glowCol = eyePrimary(eyeTheme);
 
         // Marquee backlight: a comet of light sweeps diagonally under the keycaps.
         float mqHead = physics.marqueePhase - std::floor(physics.marqueePhase);
@@ -1916,8 +2098,8 @@ private:
             drawRoundedQuadPath(cr, tl, tr, br, bl, 5.0);
             cairo_clip(cr);
             cairo_pattern_t* band = cairo_pattern_create_linear(tl.x, tl.y, br.x, br.y);
-            for (int i = 0; i < 24; ++i) {
-                float t = (float)i / 23.0f;
+            for (int i = 0; i < 10; ++i) {
+                float t = (float)i / 9.0f;
                 cairo_pattern_add_color_stop_rgba(band, t, mqCol.r, mqCol.g, mqCol.b,
                                                   std::min(1.0f, mqWave(t) * 0.80f));
             }
@@ -2026,7 +2208,7 @@ private:
                 cairo_restore(cr);
             }
 
-            if (showLegends) {
+            if (showLegends && !useCachedLegends) {
                 bool isSpace = (cap.key == PhysicalKey::Space);
                 std::string legend = isSpace ? std::string("space") : keycapLegend(cap.key);
                 if (!legend.empty()) {
@@ -2084,6 +2266,16 @@ private:
                     cairo_restore(cr);
                 }
             }
+        }
+
+        if (useCachedLegends && s_kbCache.legendSurf) {
+            cairo_save(cr);
+            cairo_translate(cr, s_kbCache.x, s_kbCache.y);
+            cairo_scale(cr, 1.0 / kbScale, 1.0 / kbScale);
+            cairo_set_source_surface(cr, s_kbCache.legendSurf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+            cairo_paint(cr);
+            cairo_restore(cr);
         }
 
         // Backlit keycap glow halos
