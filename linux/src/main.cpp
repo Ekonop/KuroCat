@@ -4750,7 +4750,6 @@ static void refreshWindowGeometry(LinuxApp& app) {
 /// 10fps when the cat is asleep, 4fps when hidden. "高帧率 60fps" in the menu restores 60fps.
 static guint desiredFrameIntervalMs(const LinuxApp& app) {
     if (!app.isVisible || app.hiddenByFullscreen) return 250;
-    if (app.settings.highFrameRate) return 16;
     double now = nowSeconds();
     bool busy = app.isDragging || !app.input.activeKeys.empty()
         || app.input.leftMouseDown || app.input.rightMouseDown || app.input.otherMouseDown
@@ -4774,7 +4773,7 @@ static guint desiredFrameIntervalMs(const LinuxApp& app) {
         || app.physics.isSkinSwapping()
         || app.pluginRuntime.hasActiveAnimation()
         || app.dropHoverState.active;
-    if (busy) return 33;
+    if (busy) return app.settings.highFrameRate ? 16 : 33;
     // Headphone nod/sway is continuous motion: keep it at 30fps instead of the 20fps idle rate (#52).
     if (app.physics.musicIntensity > 0.01f || app.physics.isMusicPlaying) return 33;
     if (app.physics.sleepiness > 0.6f) return 100;
@@ -5277,6 +5276,7 @@ static gboolean onFrameTick(gpointer) {
         bool lmb = false, rmb = false, omb = false;
         float cursorX = 0.0f, cursorY = 0.0f;
         float sleepiness = 0.0f, breathOffset = 0.0f, blinkProg = 0.0f;
+        float headYaw = 0.0f, headPitch = 0.0f, headTilt = 0.0f;
         float earTwitch = 0.0f;
         float hunt = 0.0f, dizzy = 0.0f, anger = 0.0f, petHead = 0.0f, petBody = 0.0f;
         size_t floatingKeycaps = 0, tabletTrail = 0;
@@ -5303,7 +5303,12 @@ static gboolean onFrameTick(gpointer) {
     const uint64_t curPluginOverlaySig = g_app->pluginRuntime.overlayVisualSignature();
     bool dirty = !s_lastDrawn.valid || gamepadPoseChanged || ph.holdsGamepad()
         || ph.isSkinSwapping() || s_lastDrawn.skinSwapping != ph.isSkinSwapping()
-        || want < 50
+        || st.keyboardMarquee
+        || ph.musicIntensity > 0.01f || ph.isMusicPlaying
+        || ph.scruffDrag.value > 0.02f || ph.scruffDropTimer > 0.01f
+        || ph.scruffDizzyIntensity.value > 0.02f || ph.mousePressMiddle.value > 0.02f
+        || ph.douniSlapTimer > 0.01f || ph.kbSparkTimer > 0.005f
+        || std::fabs(ph.kbImpactY.value) > 0.01f || std::fabs(ph.kbImpactTilt.value) > 0.01f
         || g_app->isDragging || g_app->isRotating || g_app->activeResizeCorner >= 0
         || s_lastDrawn.winW != winW || s_lastDrawn.winH != winH
         || s_lastDrawn.skinId != curSkin.id || s_lastDrawn.kbSkinId != kbId
@@ -5328,6 +5333,9 @@ static gboolean onFrameTick(gpointer) {
         || !nearEq(s_lastDrawn.breathOffset, ph.breathingOffset())
         || s_lastDrawn.passwordFieldFocused != ph.passwordFieldFocused
         || !nearEq(s_lastDrawn.blinkProg, ph.blinkProgress())
+        || !nearEq(s_lastDrawn.headYaw, ph.headYaw.value)
+        || !nearEq(s_lastDrawn.headPitch, ph.headPitch.value)
+        || !nearEq(s_lastDrawn.headTilt, ph.headTilt.value)
         || !nearEq(s_lastDrawn.earTwitch, ph.earTwitch.value)
         || !nearEq(s_lastDrawn.hunt, ph.huntIntensity.value)
         || !nearEq(s_lastDrawn.dizzy, ph.dizzyIntensity.value)
@@ -5373,6 +5381,9 @@ static gboolean onFrameTick(gpointer) {
         s_lastDrawn.breathOffset = ph.breathingOffset();
         s_lastDrawn.passwordFieldFocused = ph.passwordFieldFocused;
         s_lastDrawn.blinkProg = ph.blinkProgress();
+        s_lastDrawn.headYaw = ph.headYaw.value;
+        s_lastDrawn.headPitch = ph.headPitch.value;
+        s_lastDrawn.headTilt = ph.headTilt.value;
         s_lastDrawn.earTwitch = ph.earTwitch.value;
         s_lastDrawn.hunt = ph.huntIntensity.value;
         s_lastDrawn.dizzy = ph.dizzyIntensity.value;

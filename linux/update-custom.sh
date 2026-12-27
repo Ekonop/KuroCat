@@ -13,10 +13,10 @@ cd "$REPO_DIR"
 
 if [ "${1:-}" != "--no-pull" ]; then
     echo "==> Fetching upstream updates..."
-    git fetch origin main
+    git fetch upstream main
     git checkout "$BRANCH"
-    echo "==> Rebasing $BRANCH onto origin/main..."
-    git rebase origin/main
+    echo "==> Rebasing $BRANCH onto upstream/main..."
+    git rebase upstream/main
 fi
 
 echo "==> Building KuroCat..."

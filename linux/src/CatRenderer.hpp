@@ -134,7 +134,7 @@ public:
             it->second = surf;
             return;
         }
-        while (cache_.size() >= 32 && !fifo_.empty()) {
+        while (cache_.size() >= 96 && !fifo_.empty()) {
             uint64_t evictKey = fifo_.front();
             fifo_.erase(fifo_.begin());
             auto eit = cache_.find(evictKey);
@@ -4068,7 +4068,8 @@ private:
                                          const std::vector<partwarp::StripSample>& samples,
                                          partwarp::UVBox uvBox, bool vertical = false) {
         if (!partTextureSurface(tex) || tex.premulRGBA.empty() || samples.size() < 2) return;
-        std::vector<uint8_t> dst;
+        thread_local std::vector<uint8_t> dst;
+        dst.clear();
         auto res = partwarp::rasterizeStripMeshPixels(
             tex.premulRGBA.data(), tex.pixelWidth, tex.pixelHeight,
             samples.data(), (int)samples.size(), uvBox, 2.0f, dst, true, vertical
