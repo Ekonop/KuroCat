@@ -2538,6 +2538,7 @@ static void showSettingsWindow() {
             "#kuro-settings-win button.kuro-primary:hover { background: #323237; }\n"
             "#kuro-settings-win button.kuro-danger { background: #ffffff; border-color: rgba(220,38,38,0.35); color: #dc2626; }\n"
             "#kuro-settings-win button.kuro-danger:hover { background: #fef2f2; }\n"
+            "#kuro-settings-win button.kuro-step-btn { min-width: 26px; padding: 4px 6px; font-weight: 600; }\n"
             "#kuro-settings-win button.kuro-swatch { min-width: 22px; min-height: 22px; padding: 0; border-radius: 999px; border: 1px solid transparent; background: transparent; box-shadow: none; }\n"
             "#kuro-settings-win button.kuro-swatch:hover { background: rgba(0,0,0,0.06); }\n"
             "#kuro-settings-win separator { background-color: #f0f0f3; min-height: 1px; }\n";
@@ -2618,6 +2619,35 @@ static void showSettingsWindow() {
         gtk_widget_set_halign(l, GTK_ALIGN_START);
         return l;
     };
+    auto wrapComboWithSteppers = [&](GtkWidget* combo) -> GtkWidget* {
+        GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_widget_set_hexpand(row, TRUE);
+        auto makeStepBtn = [&](const char* glyph, int delta, const char* tip) -> GtkWidget* {
+            GtkWidget* btn = gtk_button_new_with_label(glyph);
+            gtk_style_context_add_class(gtk_widget_get_style_context(btn), "kuro-step-btn");
+            gtk_widget_set_tooltip_text(btn, tip);
+            gtk_widget_set_can_focus(btn, FALSE);
+            g_object_set_data(G_OBJECT(btn), "kuro-step-delta", GINT_TO_POINTER(delta));
+            g_signal_connect(btn, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer userData) {
+                GtkComboBox* cb = GTK_COMBO_BOX(userData);
+                GtkTreeModel* model = gtk_combo_box_get_model(cb);
+                if (!model) return;
+                int count = gtk_tree_model_iter_n_children(model, nullptr);
+                if (count <= 1) return;
+                int delta = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "kuro-step-delta"));
+                int cur = gtk_combo_box_get_active(cb);
+                int next = (cur < 0) ? (delta > 0 ? 0 : count - 1) : ((cur + delta + count) % count);
+                gtk_combo_box_set_active(cb, next);
+            }), combo);
+            return btn;
+        };
+        GtkWidget* prevBtn = makeStepBtn("\xe2\x80\xb9", -1, tr("上一个", "Previous", "Предыдущий"));
+        GtkWidget* nextBtn = makeStepBtn("\xe2\x80\xba", +1, tr("下一个", "Next", "Следующий"));
+        gtk_box_pack_start(GTK_BOX(row), prevBtn, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(row), combo, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(row), nextBtn, FALSE, FALSE, 0);
+        return row;
+    };
 
     // Tab 0: Appearance & Sound (8 items)
     {
@@ -2650,7 +2680,7 @@ static void showSettingsWindow() {
             if (g_app->drawArea) gtk_widget_queue_draw(g_app->drawArea);
             refreshSettingsWindow(*g_app);
         }), nullptr);
-        gtk_grid_attach(GTK_GRID(g), app.setCoatCombo, 1, r, 1, 1);
+        gtk_grid_attach(GTK_GRID(g), wrapComboWithSteppers(app.setCoatCombo), 1, r, 1, 1);
         GtkWidget* skinActions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         app.setDeleteSkinBtn = gtk_button_new_with_label(tr("删除", "Delete", "Удалить"));
         gtk_style_context_add_class(gtk_widget_get_style_context(app.setDeleteSkinBtn), "kuro-danger");
@@ -2685,7 +2715,7 @@ static void showSettingsWindow() {
                 if (g_app->drawArea) gtk_widget_queue_draw(g_app->drawArea);
             }
         }), nullptr);
-        gtk_grid_attach(GTK_GRID(g), app.setEyeCombo, 1, r++, 2, 1);
+        gtk_grid_attach(GTK_GRID(g), wrapComboWithSteppers(app.setEyeCombo), 1, r++, 2, 1);
 
         // 3. Keyboard + Import + Delete
         gtk_grid_attach(GTK_GRID(g), leftLabel(tr("键盘配色", "Keyboard", "Клавиатура")), 0, r, 1, 1);
@@ -2705,7 +2735,7 @@ static void showSettingsWindow() {
             if (g_app->drawArea) gtk_widget_queue_draw(g_app->drawArea);
             refreshSettingsWindow(*g_app);
         }), nullptr);
-        gtk_grid_attach(GTK_GRID(g), app.setKbCombo, 1, r, 1, 1);
+        gtk_grid_attach(GTK_GRID(g), wrapComboWithSteppers(app.setKbCombo), 1, r, 1, 1);
         GtkWidget* kbActions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         GtkWidget* kbBtn = gtk_button_new_with_label(tr("导入", "Import", "Импорт"));
         g_signal_connect(kbBtn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) { chooseKeyboardSkinFile(); }), nullptr);
