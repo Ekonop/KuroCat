@@ -2337,35 +2337,64 @@ static void refreshSettingsWindow(LinuxApp& app) {
     auto tr = [&](const char* zh, const char* eng, const char* ru) -> const char* { return kuro_i18n::pick(lang, zh, eng, ru); };
 
     if (app.setCoatCombo) {
-        gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app.setCoatCombo));
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("经典小黑猫", "Classic Black Cat", "Классический чёрный кот"));
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("挖煤暹罗猫", "Siamese Cat", "Сиамский кот"));
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("美短（银虎斑加白）", "Silver Tabby Shorthair", "Серебристый табби с белым"));
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("橘白猫", "Orange & White Cat", "Рыже-белый кот"));
+        static GtkWidget* s_lastCoatCombo = nullptr;
+        static std::string s_lastCoatSig;
+        std::string coatSig = std::to_string(lang) + "|" + std::to_string(app.skins.skins.size());
+        for (const auto& sk : app.skins.skins) { coatSig.push_back('|'); coatSig += sk.id; }
         int sel = (int)app.settings.coatTheme;
         for (size_t i = 0; i < app.skins.skins.size(); ++i) {
-            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), app.skins.skins[i].name.c_str());
             if (!app.settings.customSkin.empty() && app.skins.skins[i].id == app.settings.customSkin) sel = 4 + (int)i;
         }
-        gtk_combo_box_set_active(GTK_COMBO_BOX(app.setCoatCombo), sel);
+        if (s_lastCoatCombo != app.setCoatCombo || s_lastCoatSig != coatSig) {
+            s_lastCoatCombo = app.setCoatCombo;
+            s_lastCoatSig = coatSig;
+            gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app.setCoatCombo));
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("经典小黑猫", "Classic Black Cat", "Классический чёрный кот"));
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("挖煤暹罗猫", "Siamese Cat", "Сиамский кот"));
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("美短（银虎斑加白）", "Silver Tabby Shorthair", "Серебристый табби с белым"));
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), tr("橘白猫", "Orange & White Cat", "Рыже-белый кот"));
+            for (size_t i = 0; i < app.skins.skins.size(); ++i) {
+                gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setCoatCombo), app.skins.skins[i].name.c_str());
+            }
+        }
+        if (gtk_combo_box_get_active(GTK_COMBO_BOX(app.setCoatCombo)) != sel) {
+            gtk_combo_box_set_active(GTK_COMBO_BOX(app.setCoatCombo), sel);
+        }
     }
 
     if (app.setEyeCombo) {
-        gtk_combo_box_set_active(GTK_COMBO_BOX(app.setEyeCombo), (int)app.settings.eyeTheme);
+        if (gtk_combo_box_get_active(GTK_COMBO_BOX(app.setEyeCombo)) != (int)app.settings.eyeTheme) {
+            gtk_combo_box_set_active(GTK_COMBO_BOX(app.setEyeCombo), (int)app.settings.eyeTheme);
+        }
     }
 
     if (app.setKbCombo) {
-        app.kbLibrary.reload();
-        gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app.setKbCombo));
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), tr("经典奶白暖黄", "Classic Milk White", "Классическая молочно-белая"));
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), tr("暗夜极客黑", "Midnight Hacker Black", "Чёрная «Полночный хакер»"));
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), tr("复古奶油灰", "Retro Cream Gray", "Ретро кремово-серая"));
+        static GtkWidget* s_lastKbCombo = nullptr;
+        static std::string s_lastKbSig;
+        if (s_lastKbCombo != app.setKbCombo) {
+            // Only re-scan .kurokb files when the Settings window is opened/rebuilt, not on every click.
+            app.kbLibrary.reload();
+        }
+        std::string kbSig = std::to_string(lang) + "|" + std::to_string(app.kbLibrary.skins.size());
+        for (const auto& kb : app.kbLibrary.skins) { kbSig.push_back('|'); kbSig += kb.id; }
         int sel = (int)app.settings.keyboardTheme;
         for (size_t i = 0; i < app.kbLibrary.skins.size(); ++i) {
-            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), app.kbLibrary.skins[i].name.c_str());
             if (!app.settings.customKeyboard.empty() && app.kbLibrary.skins[i].id == app.settings.customKeyboard) sel = 3 + (int)i;
         }
-        gtk_combo_box_set_active(GTK_COMBO_BOX(app.setKbCombo), sel);
+        if (s_lastKbCombo != app.setKbCombo || s_lastKbSig != kbSig) {
+            s_lastKbCombo = app.setKbCombo;
+            s_lastKbSig = kbSig;
+            gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app.setKbCombo));
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), tr("经典奶白暖黄", "Classic Milk White", "Классическая молочно-белая"));
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), tr("暗夜极客黑", "Midnight Hacker Black", "Чёрная «Полночный хакер»"));
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), tr("复古奶油灰", "Retro Cream Gray", "Ретро кремово-серая"));
+            for (size_t i = 0; i < app.kbLibrary.skins.size(); ++i) {
+                gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKbCombo), app.kbLibrary.skins[i].name.c_str());
+            }
+        }
+        if (gtk_combo_box_get_active(GTK_COMBO_BOX(app.setKbCombo)) != sel) {
+            gtk_combo_box_set_active(GTK_COMBO_BOX(app.setKbCombo), sel);
+        }
     }
 
     if (app.setHeaderSubLabel) {
